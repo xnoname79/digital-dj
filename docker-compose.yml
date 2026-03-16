@@ -1,0 +1,26 @@
+services:
+  dj-digital:
+    build: .
+    container_name: dj-digital
+    environment:
+      - DISPLAY=${DISPLAY}
+      - QT_QPA_PLATFORM=xcb
+      - PULSE_SERVER=unix:/run/pulse/native
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${HOME}/.Xauthority:/root/.Xauthority:ro
+      - /run/user/1000/pulse:/run/pulse:rw
+      - ${HOME}/.config/pulse/cookie:/root/.config/pulse/cookie:ro
+      - ${HOME}/Music:/music:ro
+    devices:
+      - /dev/video0:/dev/video0
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    network_mode: host
+
+  tests:
+    build: .
+    container_name: dj-digital-tests
+    command: python -m pytest tests/ -v
+    profiles:
+      - test
