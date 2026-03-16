@@ -30,7 +30,7 @@ class DJAudioEngine:
     """Streams audio with real-time gesture-controlled effects via pygame."""
 
     # Process audio in chunks of this many seconds, queuing to pygame
-    CHUNK_DURATION = 0.5  # seconds per chunk
+    CHUNK_DURATION = 0.1  # seconds per chunk (smaller = smoother effect changes)
 
     def __init__(self, sample_rate: int = cfg.DJ_SAMPLE_RATE,
                  buffer_size: int = cfg.DJ_BUFFER_SIZE):
@@ -59,6 +59,9 @@ class DJAudioEngine:
         self._pitch = PitchShifter()
         self._echo = Echo(sample_rate)
         self._reverb = Reverb(sample_rate)
+
+        # Previous volume for smooth ramping
+        self._prev_volume: float = 0.8
 
         # Loop
         self._loop_start: int = -1
@@ -233,132 +236,151 @@ class DJAudioEngine:
         if self._pygame_initialized:
             pygame.mixer.stop()
 
+    def _process_chunk(self, chunk_samples: int, ctrl: DJControlState) -> np.ndarray:
+        """Read audio from both decks, mix, apply effects, return int16 buffer."""
+        # Scratch: modify playhead speed
+        scratch = ctrl.scratch_speed
+        if abs(scratch) > 0.05:
+            advance = int(chunk_samples * (1.0 + scratch * 2.0))
+        else:
+            advance = chunk_samples
+
+        # Read chunk from Deck A
+        read_samples = max(abs(advance), 1)
+        chunk_a = self._get_chunk(read_samples) if self._audio_data is not None else np.zeros((read_samples, 2), dtype=np.float32)
+
+        # Read chunk from Deck B
+        chunk_b = self._get_chunk_b(read_samples) if self._audio_data_b is not None else np.zeros((read_samples, 2), dtype=np.float32)
+
+        # Crossfade mix
+        cf = ctrl.crossfade
+        if cf <= 0.01:
+            chunk = chunk_a
+        elif cf >= 0.99:
+            chunk = chunk_b
+        else:
+            gain_a = np.cos(cf * np.pi / 2)
+            gain_b = np.sin(cf * np.pi / 2)
+            chunk = (chunk_a * gain_a + chunk_b * gain_b).astype(np.float32)
+
+        # Reverse audio when scratching backward
+        if advance < 0:
+            chunk = chunk[::-1].copy()
+
+        # Advance Deck A playhead (with loop support)
+        self._playhead += advance
+        if self.loop_active:
+            loop_len = self._loop_end - self._loop_start
+            if self._playhead >= self._loop_end:
+                self._playhead = self._loop_start + (self._playhead - self._loop_end) % loop_len
+            elif self._playhead < self._loop_start:
+                self._playhead = self._loop_end - (self._loop_start - self._playhead) % loop_len
+        else:
+            if self._playhead >= self._total_samples:
+                self._playhead %= self._total_samples
+            elif self._playhead < 0:
+                self._playhead %= self._total_samples
+
+        # Advance Deck B playhead
+        if self._audio_data_b is not None:
+            self._playhead_b += chunk_samples
+            if self._playhead_b >= self._total_samples_b:
+                self._playhead_b %= self._total_samples_b
+
+        # Apply effects chain
+        # 1. Pitch shift
+        if abs(ctrl.pitch_shift) >= 0.05:
+            chunk, _ = self._pitch.process(
+                chunk, ctrl.pitch_shift, self._get_extra_samples
+            )
+
+        # 2. Low-pass filter
+        if ctrl.lowpass_cutoff < 0.99:
+            chunk = self._lowpass.process(chunk, ctrl.lowpass_cutoff)
+
+        # 3. High-pass filter
+        if ctrl.highpass_cutoff > 0.01:
+            chunk = self._highpass.process(chunk, ctrl.highpass_cutoff)
+
+        # Clip after filters to prevent feeding overflow into echo/reverb
+        np.clip(chunk, -1.0, 1.0, out=chunk)
+
+        # 4. Echo (with optional beat sync)
+        if ctrl.echo_wet > 0.01:
+            delay_norm = ctrl.echo_delay_norm
+            if ctrl.bpm > 0:
+                delay_norm = self._beat_sync_delay(ctrl.bpm, ctrl.echo_delay_norm)
+            chunk = self._echo.process(chunk, ctrl.echo_wet, delay_norm)
+
+        # 5. Reverb
+        if ctrl.reverb_freeze:
+            chunk = self._reverb.process(chunk, freeze=True)
+
+        # 6. Volume + mute (smooth ramp to avoid clicks)
+        target_vol = 0.0 if ctrl.is_muted else ctrl.volume
+        if abs(target_vol - self._prev_volume) > 0.001:
+            ramp = np.linspace(self._prev_volume, target_vol, len(chunk), dtype=np.float32)
+            chunk = chunk * ramp[:, np.newaxis]
+        else:
+            chunk = chunk * target_vol
+        self._prev_volume = target_vol
+
+        # Final clip
+        np.clip(chunk, -1.0, 1.0, out=chunk)
+
+        return (chunk * 32767).astype(np.int16)
+
     def _playback_loop(self):
-        """Background thread: process chunks and queue to pygame."""
+        """Background thread: double-buffered playback for gapless audio."""
         chunk_samples = int(self.sample_rate * self.CHUNK_DURATION)
         channel = pygame.mixer.Channel(0)
 
         print(f"Playback loop started (chunk={chunk_samples} samples, {self.CHUNK_DURATION}s)")
+
+        # Pre-process first chunk
+        with self._lock:
+            ctrl = self._control
+        first_data = self._process_chunk(chunk_samples, ctrl)
+        first_sound = pygame.mixer.Sound(buffer=first_data.tobytes())
+        channel.play(first_sound)
 
         while self._playing and (self._audio_data is not None or self._audio_data_b is not None):
             with self._lock:
                 ctrl = self._control
 
             if not ctrl.is_playing:
+                # Pause: wait until unpaused
+                channel.pause()
+                while not ctrl.is_playing and self._playing:
+                    time.sleep(0.05)
+                    with self._lock:
+                        ctrl = self._control
+                if self._playing:
+                    channel.unpause()
+                continue
+
+            # Process next chunk while current one is still playing
+            try:
+                int_data = self._process_chunk(chunk_samples, ctrl)
+                next_sound = pygame.mixer.Sound(buffer=int_data.tobytes())
+            except Exception as e:
+                print(f"Effect processing error: {e}")
                 time.sleep(0.05)
                 continue
 
-            # Wait if channel is still playing previous chunk
-            # Use a smaller wait to stay responsive to control changes
-            while channel.get_busy() and self._playing:
-                time.sleep(0.02)
+            # Queue next chunk — pygame will start it immediately when current finishes
+            # This eliminates the gap between chunks
+            channel.queue(next_sound)
+
+            # Wait until the queued sound starts playing (current chunk finished)
+            # channel.get_queue() returns None once the queued sound becomes current
+            while channel.get_queue() is not None and self._playing:
+                time.sleep(0.005)
 
             if not self._playing:
                 break
 
-            # Scratch: modify playhead speed
-            scratch = ctrl.scratch_speed
-            if abs(scratch) > 0.05:
-                advance = int(chunk_samples * (1.0 + scratch * 2.0))
-            else:
-                advance = chunk_samples
-
-            # Read chunk from Deck A
-            read_samples = abs(advance)
-            chunk_a = self._get_chunk(read_samples) if self._audio_data is not None else np.zeros((read_samples, 2), dtype=np.float32)
-
-            # Read chunk from Deck B
-            chunk_b = self._get_chunk_b(read_samples) if self._audio_data_b is not None else np.zeros((read_samples, 2), dtype=np.float32)
-
-            # Crossfade mix
-            cf = ctrl.crossfade
-            if cf <= 0.01:
-                chunk = chunk_a
-            elif cf >= 0.99:
-                chunk = chunk_b
-            else:
-                gain_a = np.cos(cf * np.pi / 2)
-                gain_b = np.sin(cf * np.pi / 2)
-                chunk = (chunk_a * gain_a + chunk_b * gain_b).astype(np.float32)
-
-            # Reverse audio when scratching backward
-            if advance < 0:
-                chunk = chunk[::-1].copy()
-
-            # Advance Deck A playhead (with loop support)
-            self._playhead += advance
-            if self.loop_active:
-                loop_len = self._loop_end - self._loop_start
-                if self._playhead >= self._loop_end:
-                    self._playhead = self._loop_start + (self._playhead - self._loop_end) % loop_len
-                elif self._playhead < self._loop_start:
-                    self._playhead = self._loop_end - (self._loop_start - self._playhead) % loop_len
-            else:
-                if self._playhead >= self._total_samples:
-                    self._playhead %= self._total_samples
-                elif self._playhead < 0:
-                    self._playhead %= self._total_samples
-
-            # Advance Deck B playhead
-            if self._audio_data_b is not None:
-                self._playhead_b += chunk_samples  # Deck B always plays at normal speed
-                if self._playhead_b >= self._total_samples_b:
-                    self._playhead_b %= self._total_samples_b
-
-            # Re-read controls (may have changed during wait)
-            with self._lock:
-                ctrl = self._control
-
-            # Apply effects chain
-            try:
-                # 1. Pitch shift
-                if abs(ctrl.pitch_shift) >= 0.05:
-                    chunk, _ = self._pitch.process(
-                        chunk, ctrl.pitch_shift, self._get_extra_samples
-                    )
-
-                # 2. Low-pass filter
-                if ctrl.lowpass_cutoff < 0.99:
-                    chunk = self._lowpass.process(chunk, ctrl.lowpass_cutoff)
-
-                # 3. High-pass filter
-                if ctrl.highpass_cutoff > 0.01:
-                    chunk = self._highpass.process(chunk, ctrl.highpass_cutoff)
-
-                # 4. Echo (with optional beat sync)
-                if ctrl.echo_wet > 0.01:
-                    delay_norm = ctrl.echo_delay_norm
-                    if ctrl.bpm > 0:
-                        delay_norm = self._beat_sync_delay(ctrl.bpm, ctrl.echo_delay_norm)
-                    chunk = self._echo.process(chunk, ctrl.echo_wet, delay_norm)
-
-                # 5. Reverb
-                if ctrl.reverb_freeze:
-                    chunk = self._reverb.process(chunk, freeze=True)
-
-                # 6. Volume + mute
-                if ctrl.is_muted:
-                    chunk = chunk * 0
-                else:
-                    chunk = chunk * ctrl.volume
-
-                # Clip
-                np.clip(chunk, -1.0, 1.0, out=chunk)
-
-            except Exception as e:
-                print(f"Effect processing error: {e}")
-
-            # Convert float32 [-1,1] to int16 for pygame
-            int_data = (chunk * 32767).astype(np.int16)
-
-            # Create pygame Sound and play
-            try:
-                sound = pygame.mixer.Sound(buffer=int_data.tobytes())
-                channel.play(sound)
-            except Exception as e:
-                print(f"Playback error: {e}")
-                time.sleep(0.1)
-
+        channel.stop()
         print("Playback loop ended")
 
     def update_controls(self, state: DJControlState):

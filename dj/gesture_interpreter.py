@@ -284,13 +284,13 @@ class GestureInterpreter:
         if detected == "crossfade":
             # Distance between wrists controls crossfade position
             wrist_dist = distance(lm_l[0], lm_r[0])
-            cf_range = cfg.DJ_VOLUME_MAX_DIST - cfg.DJ_VOLUME_MIN_DIST
+            cf_range = cfg.DJ_CROSSFADE_MAX_DIST - cfg.DJ_CROSSFADE_MIN_DIST
             if cf_range > 0:
-                cf_raw = (wrist_dist - cfg.DJ_VOLUME_MIN_DIST) / cf_range
+                cf_raw = (wrist_dist - cfg.DJ_CROSSFADE_MIN_DIST) / cf_range
             else:
                 cf_raw = 0.5
             cf_raw = max(0.0, min(1.0, cf_raw))
-            self.state.crossfade = _ema(self.state.crossfade, cf_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA)
+            self.state.crossfade = _ema(self.state.crossfade, cf_raw, cfg.DJ_CROSSFADE_SMOOTHING_ALPHA)
 
             self.state.two_hand_mode = True
             self.state.left_gesture = "crossfade"

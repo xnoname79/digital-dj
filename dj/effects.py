@@ -41,9 +41,7 @@ class LowPassFilter:
         # Only recompute if cutoff changed significantly
         if abs(cutoff_hz - self._current_cutoff_hz) > 10:
             self._update_coefficients(cutoff_hz)
-            # Reset filter state on large changes to avoid transients
-            self._zi_left = None
-            self._zi_right = None
+            # Keep filter state (zi) — do NOT reset, to avoid clicks/pops
 
         if cutoff_hz >= cfg.DJ_FILTER_MAX_HZ - 50:
             return chunk  # Bypass when fully open
@@ -93,8 +91,7 @@ class HighPassFilter:
 
         if abs(cutoff_hz - self._current_cutoff_hz) > 10:
             self._update_coefficients(cutoff_hz)
-            self._zi_left = None
-            self._zi_right = None
+            # Keep filter state (zi) — do NOT reset, to avoid clicks/pops
 
         if cutoff_hz <= cfg.DJ_HPF_MIN_HZ + 5:
             return chunk  # Bypass when fully off
@@ -177,7 +174,7 @@ class Echo:
 
     def process(self, chunk: np.ndarray, wet: float, delay_norm: float) -> np.ndarray:
         """
-        Apply echo effect.
+        Apply echo effect (vectorized for performance).
         wet: 0.0 (dry) to ~0.7 (full echo)
         delay_norm: 0.0-1.0 maps to DJ_ECHO_MIN_MS..DJ_ECHO_MAX_MS
         """
@@ -188,17 +185,25 @@ class Echo:
         delay_samples = int(self._sample_rate * delay_ms / 1000)
         delay_samples = max(1, min(delay_samples, len(self._buffer)))
 
-        output = chunk.copy()
+        n = len(chunk)
         buf_len = len(self._buffer)
 
-        for i in range(len(chunk)):
-            read_pos = (self._write_pos - delay_samples) % buf_len
-            delayed = self._buffer[read_pos]
+        # Read delayed samples from buffer (vectorized)
+        read_indices = np.arange(n)
+        read_positions = (self._write_pos - delay_samples + read_indices) % buf_len
+        delayed = self._buffer[read_positions]
 
-            output[i] = chunk[i] + wet * delayed
-            self._buffer[self._write_pos] = chunk[i] + cfg.DJ_ECHO_FEEDBACK * delayed
-            self._write_pos = (self._write_pos + 1) % buf_len
+        # Output = dry + wet * delayed
+        output = chunk + wet * delayed
 
+        # Write new values into buffer
+        write_positions = (self._write_pos + read_indices) % buf_len
+        self._buffer[write_positions] = chunk + cfg.DJ_ECHO_FEEDBACK * delayed
+
+        self._write_pos = (self._write_pos + n) % buf_len
+
+        # Soft-clip to prevent harsh distortion
+        np.clip(output, -1.0, 1.0, out=output)
         return output.astype(np.float32)
 
 
@@ -221,10 +226,39 @@ class Reverb:
 
         self._frozen_tail = None
 
+    def _process_comb(self, chunk: np.ndarray, buf: np.ndarray, pos: int) -> tuple[np.ndarray, int]:
+        """Process one comb filter (sample-by-sample, unavoidable due to feedback)."""
+        buf_len = len(buf)
+        n = len(chunk)
+        comb_out = np.empty_like(chunk)
+        fb = self._comb_feedback
+
+        for i in range(n):
+            delayed = buf[pos]
+            buf[pos] = chunk[i] + fb * delayed
+            comb_out[i] = delayed
+            pos = (pos + 1) % buf_len
+
+        return comb_out, pos
+
+    def _process_allpass(self, data: np.ndarray, buf: np.ndarray, pos: int) -> tuple[np.ndarray, int]:
+        """Process one allpass filter (sample-by-sample, unavoidable due to feedback)."""
+        buf_len = len(buf)
+        n = len(data)
+        g = self._ap_gain
+        output = np.empty_like(data)
+
+        for i in range(n):
+            delayed = buf[pos]
+            buf[pos] = data[i] + g * delayed
+            output[i] = delayed - g * data[i]
+            pos = (pos + 1) % buf_len
+
+        return output, pos
+
     def process(self, chunk: np.ndarray, freeze: bool) -> np.ndarray:
         """Apply reverb. If freeze=True, loop the reverb tail."""
         if freeze and self._frozen_tail is not None:
-            # Return frozen tail, cycling
             n = len(chunk)
             tail_len = len(self._frozen_tail)
             if tail_len == 0:
@@ -232,47 +266,28 @@ class Reverb:
             out = np.tile(self._frozen_tail, (n // tail_len + 1, 1))[:n]
             return (chunk * 0.3 + out * 0.7).astype(np.float32)
 
-        # Normal reverb processing
-        output = np.zeros_like(chunk)
+        # Scale input down to prevent accumulation clipping
+        scaled_input = chunk * 0.5
 
         # Sum of 4 comb filters (parallel)
+        output = np.zeros_like(chunk)
         for idx in range(4):
-            buf = self._comb_buffers[idx]
-            pos = self._comb_positions[idx]
-            buf_len = len(buf)
-            comb_out = np.zeros_like(chunk)
-
-            for i in range(len(chunk)):
-                delayed = buf[pos]
-                new_val = chunk[i] + self._comb_feedback * delayed
-                buf[pos] = new_val
-                comb_out[i] = delayed
-                pos = (pos + 1) % buf_len
-
-            self._comb_positions[idx] = pos
+            comb_out, self._comb_positions[idx] = self._process_comb(
+                scaled_input, self._comb_buffers[idx], self._comb_positions[idx]
+            )
             output += comb_out
-
-        output /= 4.0
+        output *= 0.25  # Average
 
         # Series of 2 allpass filters
         for idx in range(2):
-            buf = self._ap_buffers[idx]
-            pos = self._ap_positions[idx]
-            buf_len = len(buf)
-            g = self._ap_gain
-
-            for i in range(len(output)):
-                delayed = buf[pos]
-                input_val = output[i]
-                buf[pos] = input_val + g * delayed
-                output[i] = delayed - g * input_val
-                pos = (pos + 1) % buf_len
-
-            self._ap_positions[idx] = pos
+            output, self._ap_positions[idx] = self._process_allpass(
+                output, self._ap_buffers[idx], self._ap_positions[idx]
+            )
 
         if freeze:
             self._frozen_tail = output[-min(len(output), 2048):].copy()
 
-        # Mix: mostly dry with some wet reverb
-        result = (chunk * 0.75 + output * 0.25).astype(np.float32)
-        return result
+        # Mix and soft-clip
+        result = chunk * 0.75 + output * 0.25
+        np.clip(result, -1.0, 1.0, out=result)
+        return result.astype(np.float32)
