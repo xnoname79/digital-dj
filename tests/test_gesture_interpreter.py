@@ -148,7 +148,10 @@ class TestDJControlState:
         assert state.is_playing is True
         assert state.is_muted is False
         assert state.lowpass_cutoff == 1.0
+        assert state.highpass_cutoff == 0.0
         assert state.pitch_shift == 0.0
+        assert state.crossfade == 0.0
+        assert state.bpm == 0.0
         assert state.two_hand_mode is False
 
 
@@ -411,3 +414,46 @@ class TestParameterRetention:
         for _ in range(10):
             state = self.interp.update(None, None)
         assert abs(state.echo_wet - echo_before) < 0.01
+
+
+class TestTwoHandCrossfade:
+    """Tests for two-hand both-open → crossfade control."""
+
+    def setup_method(self):
+        self.interp = GestureInterpreter()
+
+    def test_both_open_activates_crossfade(self):
+        """Both hands open → crossfade mode."""
+        left = _make_open_hand("Right", wrist_x=0.3)
+        right = _make_open_hand("Left", wrist_x=0.7)
+        state = self.interp.update(left, right)
+        assert state.two_hand_mode is True
+        assert state.left_gesture == "crossfade"
+
+    def test_crossfade_changes_with_distance(self):
+        """Far apart hands → higher crossfade value."""
+        left = _make_open_hand("Right", wrist_x=0.1)
+        right = _make_open_hand("Left", wrist_x=0.9)
+        for _ in range(30):
+            state = self.interp.update(left, right)
+        assert state.crossfade > 0.5
+
+
+class TestNewControlFields:
+    """Tests for new DJControlState fields."""
+
+    def test_highpass_cutoff_default(self):
+        state = DJControlState()
+        assert state.highpass_cutoff == 0.0
+
+    def test_crossfade_default(self):
+        state = DJControlState()
+        assert state.crossfade == 0.0
+
+    def test_bpm_default(self):
+        state = DJControlState()
+        assert state.bpm == 0.0
+
+    def test_scratch_speed_default(self):
+        state = DJControlState()
+        assert state.scratch_speed == 0.0

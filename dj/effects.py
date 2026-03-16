@@ -64,6 +64,55 @@ class LowPassFilter:
         return result
 
 
+class HighPassFilter:
+    """Biquad IIR high-pass filter with smooth cutoff sweeping."""
+
+    def __init__(self, sample_rate: int = cfg.DJ_SAMPLE_RATE):
+        self.sample_rate = sample_rate
+        self._current_cutoff_hz = cfg.DJ_HPF_MIN_HZ
+        self._sos = None
+        self._zi_left = None
+        self._zi_right = None
+        self._update_coefficients(cfg.DJ_HPF_MIN_HZ)
+
+    def _update_coefficients(self, cutoff_hz: float):
+        cutoff_hz = max(cfg.DJ_HPF_MIN_HZ, min(cfg.DJ_HPF_MAX_HZ, cutoff_hz))
+        nyquist = self.sample_rate / 2
+        norm_cutoff = max(cutoff_hz / nyquist, 0.001)
+        self._sos = butter(4, norm_cutoff, btype='high', output='sos')
+        self._current_cutoff_hz = cutoff_hz
+
+    def process(self, chunk: np.ndarray, cutoff_norm: float) -> np.ndarray:
+        """
+        Process stereo chunk with high-pass filter.
+        cutoff_norm: 0.0 (off/20Hz) to 1.0 (5kHz)
+        """
+        log_min = np.log10(cfg.DJ_HPF_MIN_HZ)
+        log_max = np.log10(cfg.DJ_HPF_MAX_HZ)
+        cutoff_hz = 10 ** (log_min + cutoff_norm * (log_max - log_min))
+
+        if abs(cutoff_hz - self._current_cutoff_hz) > 10:
+            self._update_coefficients(cutoff_hz)
+            self._zi_left = None
+            self._zi_right = None
+
+        if cutoff_hz <= cfg.DJ_HPF_MIN_HZ + 5:
+            return chunk  # Bypass when fully off
+
+        left = chunk[:, 0].copy()
+        right = chunk[:, 1].copy()
+
+        if self._zi_left is None:
+            self._zi_left = np.zeros((self._sos.shape[0], 2))
+        if self._zi_right is None:
+            self._zi_right = np.zeros((self._sos.shape[0], 2))
+
+        left, self._zi_left = sosfilt(self._sos, left, zi=self._zi_left)
+        right, self._zi_right = sosfilt(self._sos, right, zi=self._zi_right)
+
+        return np.column_stack([left, right]).astype(np.float32)
+
+
 class PitchShifter:
     """Simple pitch shift via resampling (changes both pitch and speed like vinyl)."""
 

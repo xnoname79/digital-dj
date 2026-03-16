@@ -54,6 +54,13 @@ class DJMainWindow(QMainWindow):
         # FPS tracking
         self.frame_times: list[float] = []
 
+        # Tap tempo
+        self._tap_times: list[float] = []
+        # Loop state: 0=none, 1=start set, 2=looping
+        self._loop_state: int = 0
+        # Active deck for loading
+        self._load_deck: str = "a"
+
         self._setup_ui()
         self._setup_camera()
 
@@ -120,12 +127,19 @@ class DJMainWindow(QMainWindow):
         )
         print(f"Selected file: {path!r}")
         if path:
-            self.status_label.setText(f"Loading: {path}...")
-            success = self.audio_engine.load_file(path)
+            deck = self._load_deck
+            self.status_label.setText(f"Loading to Deck {deck.upper()}: {path}...")
+            success = self.audio_engine.load_file(path, deck=deck)
             if success:
-                self.controls_display.set_track_name(self.audio_engine.filename)
-                self.audio_engine.start()
-                self.status_label.setText(f"Playing: {self.audio_engine.filename}")
+                if deck == "b":
+                    self.controls_display.set_track_name_b(self.audio_engine.filename_b)
+                else:
+                    self.controls_display.set_track_name(self.audio_engine.filename)
+                if not self.audio_engine._playing:
+                    self.audio_engine.start()
+                fn = self.audio_engine.filename_b if deck == "b" else self.audio_engine.filename
+                self.status_label.setText(f"Deck {deck.upper()}: {fn}")
+                self._load_deck = "a"  # Reset to deck A after loading
             else:
                 self.status_label.setText("Failed to load file!")
         else:
@@ -186,8 +200,52 @@ class DJMainWindow(QMainWindow):
             state = self.gesture_interpreter.state
             state.is_playing = not state.is_playing
             self.audio_engine.update_controls(state)
+        elif event.key() == Qt.Key.Key_T:
+            self._handle_tap_tempo()
+        elif event.key() == Qt.Key.Key_L:
+            self._handle_loop()
+        elif event.key() == Qt.Key.Key_1:
+            self._load_deck = "a"
+            self.status_label.setText("Deck A selected — click Load Track")
+        elif event.key() == Qt.Key.Key_2:
+            self._load_deck = "b"
+            self.status_label.setText("Deck B selected — click Load Track")
         else:
             super().keyPressEvent(event)
+
+    def _handle_tap_tempo(self):
+        """Record tap and calculate BPM from recent taps."""
+        now = time.time()
+        # Remove taps older than 3 seconds
+        self._tap_times = [t for t in self._tap_times if now - t < 3.0]
+        self._tap_times.append(now)
+
+        if len(self._tap_times) >= 3:
+            intervals = [
+                self._tap_times[i] - self._tap_times[i - 1]
+                for i in range(1, len(self._tap_times))
+            ]
+            avg_interval = sum(intervals) / len(intervals)
+            if avg_interval > 0:
+                bpm = 60.0 / avg_interval
+                bpm = max(60.0, min(200.0, bpm))  # Clamp to reasonable range
+                self.gesture_interpreter.state.bpm = bpm
+                self.status_label.setText(f"BPM: {bpm:.0f}")
+
+    def _handle_loop(self):
+        """Cycle through loop states: none → start set → looping → none."""
+        if self._loop_state == 0:
+            self.audio_engine.set_loop_start()
+            self._loop_state = 1
+            self.status_label.setText("Loop: start set (press L again for end)")
+        elif self._loop_state == 1:
+            self.audio_engine.set_loop_end()
+            self._loop_state = 2
+            self.status_label.setText("Loop: active (press L to clear)")
+        else:
+            self.audio_engine.clear_loop()
+            self._loop_state = 0
+            self.status_label.setText("Loop: cleared")
 
     def closeEvent(self, event):
         """Clean up on window close."""

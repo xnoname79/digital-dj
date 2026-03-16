@@ -32,11 +32,14 @@ class DJControlState:
     # Continuous (0.0 - 1.0 unless noted)
     volume: float = 0.8
     lowpass_cutoff: float = 1.0       # 1.0 = fully open (20kHz)
+    highpass_cutoff: float = 0.0      # 0.0 = off (20Hz), 1.0 = 5kHz
     pitch_shift: float = 0.0          # -1.0 to +1.0 → maps to +/- semitones
     echo_wet: float = 0.0
     echo_delay_norm: float = 0.4      # 0-1, maps to DJ_ECHO_MIN_MS..MAX_MS
     reverb_freeze: bool = False
     scratch_speed: float = 0.0        # -1.0 to +1.0 (negative = reverse)
+    bpm: float = 0.0                  # 0 = manual echo, >0 = beat-synced
+    crossfade: float = 0.0            # 0.0 = Deck A, 1.0 = Deck B
 
     # Discrete triggers
     is_playing: bool = True
@@ -126,6 +129,15 @@ def _is_peace_sign_y(landmarks: list) -> bool:
     return index_up and middle_up and ring_down and pinky_down
 
 
+def _is_all_extended_y(landmarks: list) -> bool:
+    """All four fingers extended — using Y-position comparison."""
+    index_up = _finger_extended_y(landmarks, 8, 6, 5)
+    middle_up = _finger_extended_y(landmarks, 12, 10, 9)
+    ring_up = _finger_extended_y(landmarks, 16, 14, 13)
+    pinky_up = _finger_extended_y(landmarks, 20, 18, 17)
+    return index_up and middle_up and ring_up and pinky_up
+
+
 class _GestureTracker:
     """Tracks gesture stability for one hand — requires N consistent frames."""
 
@@ -163,6 +175,7 @@ class GestureInterpreter:
         self._left_prev_gesture = "none"
         self._right_prev_gesture = "none"
         self._two_hand_pose = "none"  # "volume", "pitch", or "none"
+        self._left_prev_wrist_x: float = 0.5  # For scratch velocity tracking
 
     def update(self, left_hand: HandData | None, right_hand: HandData | None) -> DJControlState:
         """Process current frame hands and return updated control state.
@@ -223,6 +236,8 @@ class GestureInterpreter:
             detected = "volume"
         elif _is_peace_sign_y(lm_l) and _is_peace_sign_y(lm_r):
             detected = "pitch"
+        elif _is_all_extended_y(lm_l) and _is_all_extended_y(lm_r):
+            detected = "crossfade"
 
         self._two_hand_pose = detected
 
@@ -264,6 +279,24 @@ class GestureInterpreter:
             self.state.right_gesture = "pitch"
             self._left_prev_gesture = "pitch"
             self._right_prev_gesture = "pitch"
+            return True
+
+        if detected == "crossfade":
+            # Distance between wrists controls crossfade position
+            wrist_dist = distance(lm_l[0], lm_r[0])
+            cf_range = cfg.DJ_VOLUME_MAX_DIST - cfg.DJ_VOLUME_MIN_DIST
+            if cf_range > 0:
+                cf_raw = (wrist_dist - cfg.DJ_VOLUME_MIN_DIST) / cf_range
+            else:
+                cf_raw = 0.5
+            cf_raw = max(0.0, min(1.0, cf_raw))
+            self.state.crossfade = _ema(self.state.crossfade, cf_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA)
+
+            self.state.two_hand_mode = True
+            self.state.left_gesture = "crossfade"
+            self.state.right_gesture = "crossfade"
+            self._left_prev_gesture = "crossfade"
+            self._right_prev_gesture = "crossfade"
             return True
 
         # Poses don't match a two-hand control → fall through to single-hand
@@ -328,7 +361,12 @@ class GestureInterpreter:
         else:
             self.state.is_muted = False
             self.state.left_gesture = "idle"
-            # Do NOT reset lowpass_cutoff — hold last value
+            # Scratch: track wrist X velocity
+            wrist_x = lm[0][0]
+            velocity = (wrist_x - self._left_prev_wrist_x) * cfg.DJ_SCRATCH_SENSITIVITY
+            velocity = max(-1.0, min(1.0, velocity))
+            self.state.scratch_speed = _ema(self.state.scratch_speed, velocity)
+            self._left_prev_wrist_x = wrist_x
 
     def _process_right(self, hand: HandData):
         lm = hand.landmarks
@@ -357,4 +395,7 @@ class GestureInterpreter:
         else:
             self.state.reverb_freeze = False
             self.state.right_gesture = "idle"
-            # Do NOT reset pitch_shift or echo_wet — hold last values
+            # HPF control: hand high = cut bass, hand low = off
+            wrist_y = lm[0][1]
+            hpf = 1.0 - max(0.0, min(1.0, wrist_y))  # top=1.0 (cut bass), bottom=0.0 (off)
+            self.state.highpass_cutoff = _ema(self.state.highpass_cutoff, hpf)

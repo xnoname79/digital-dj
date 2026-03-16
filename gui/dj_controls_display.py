@@ -126,12 +126,19 @@ class DJControlsDisplay(QWidget):
         self.load_btn.clicked.connect(self.file_requested.emit)
         layout.addWidget(self.load_btn)
 
-        # Track info
-        self.track_label = QLabel("No track loaded")
-        self.track_label.setFont(QFont("Arial", 13, QFont.Weight.Bold))
+        # Track info — Deck A
+        self.track_label = QLabel("A: No track loaded")
+        self.track_label.setFont(QFont("Arial", 12, QFont.Weight.Bold))
         self.track_label.setStyleSheet(f"color: {cfg.DJ_ACCENT_COLOR};")
         self.track_label.setWordWrap(True)
         layout.addWidget(self.track_label)
+
+        # Track info — Deck B
+        self.track_label_b = QLabel("B: No track loaded")
+        self.track_label_b.setFont(QFont("Arial", 12, QFont.Weight.Bold))
+        self.track_label_b.setStyleSheet("color: #FF9800;")
+        self.track_label_b.setWordWrap(True)
+        layout.addWidget(self.track_label_b)
 
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #888; font-size: 12px;")
@@ -149,16 +156,20 @@ class DJControlsDisplay(QWidget):
         effects_layout = QVBoxLayout(effects_group)
 
         self.volume_bar = EffectBar("Volume", "#4CAF50")
-        self.filter_bar = EffectBar("Filter", "#FF9800")
+        self.filter_bar = EffectBar("LPF", "#FF9800")
+        self.hpf_bar = EffectBar("HPF", "#FF5722")
         self.pitch_bar = EffectBar("Pitch", "#E91E63")
         self.echo_bar = EffectBar("Echo", "#9C27B0")
         self.reverb_bar = EffectBar("Reverb", "#2196F3")
+        self.crossfade_bar = EffectBar("X-Fade", "#607D8B")
 
         effects_layout.addWidget(self.volume_bar)
         effects_layout.addWidget(self.filter_bar)
+        effects_layout.addWidget(self.hpf_bar)
         effects_layout.addWidget(self.pitch_bar)
         effects_layout.addWidget(self.echo_bar)
         effects_layout.addWidget(self.reverb_bar)
+        effects_layout.addWidget(self.crossfade_bar)
         layout.addWidget(effects_group)
 
         # Gesture guide
@@ -168,8 +179,14 @@ class DJControlsDisplay(QWidget):
             ("☝+☝ Index only", "Volume (distance)"),
             ("✌+✌ Peace sign", "Pitch (distance)"),
             ("L Open + Y", "Filter sweep"),
+            ("L Idle + X", "Scratch"),
             ("L Fist", "Mute"),
             ("Space", "Play/Pause"),
+            ("T", "Tap Tempo (BPM)"),
+            ("L", "Loop (set/end/clear)"),
+            ("✋+✋ Both open", "Crossfade A↔B"),
+            ("1 / 2", "Select Deck A/B"),
+            ("R Idle + Y", "HPF (up=cut bass)"),
             ("R Open + Y", "Echo (up=wet, Y=delay)"),
             ("R Fist", "Reverb freeze"),
         ]
@@ -191,10 +208,12 @@ class DJControlsDisplay(QWidget):
         """Update all effect displays from current state."""
         self.volume_bar.set_value(0.0 if state.is_muted else state.volume)
         self.filter_bar.set_value(state.lowpass_cutoff)
+        self.hpf_bar.set_value(state.highpass_cutoff)
         # Pitch: map -1..+1 to 0..1
         self.pitch_bar.set_value((state.pitch_shift + 1.0) / 2.0)
         self.echo_bar.set_value(state.echo_wet / cfg.DJ_ECHO_MAX_WET if cfg.DJ_ECHO_MAX_WET > 0 else 0)
         self.reverb_bar.set_value(1.0 if state.reverb_freeze else 0.0)
+        self.crossfade_bar.set_value(state.crossfade)
 
         # Status
         parts = []
@@ -206,10 +225,15 @@ class DJControlsDisplay(QWidget):
             parts.append("MUTED")
         if state.two_hand_mode:
             parts.append("VOL" if state.left_gesture == "volume" else "PITCH")
+        if state.bpm > 0:
+            parts.append(f"BPM:{state.bpm:.0f}")
         self.status_label.setText(" | ".join(parts))
 
     def update_waveform(self, position_norm: float, current_sec: float, total_sec: float):
         self.waveform.set_position(position_norm, current_sec, total_sec)
 
     def set_track_name(self, name: str):
-        self.track_label.setText(name)
+        self.track_label.setText(f"A: {name}")
+
+    def set_track_name_b(self, name: str):
+        self.track_label_b.setText(f"B: {name}")

@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from dj.effects import LowPassFilter, PitchShifter, Echo, Reverb
+from dj.effects import LowPassFilter, HighPassFilter, PitchShifter, Echo, Reverb
 
 
 def _make_chunk(n_samples: int = 512, freq: float = 440.0, sr: int = 44100) -> np.ndarray:
@@ -31,6 +31,28 @@ class TestLowPassFilter:
         lpf = LowPassFilter()
         chunk = _make_chunk(256)
         result = lpf.process(chunk, cutoff_norm=0.5)
+        assert result.shape == chunk.shape
+        assert result.dtype == np.float32
+
+
+class TestHighPassFilter:
+    def test_passthrough_when_off(self):
+        hpf = HighPassFilter()
+        chunk = _make_chunk()
+        result = hpf.process(chunk, cutoff_norm=0.0)
+        # Should return original chunk when filter is off
+        np.testing.assert_array_equal(result, chunk)
+
+    def test_attenuates_low_freq(self):
+        hpf = HighPassFilter()
+        chunk = _make_chunk(freq=100)  # Low frequency
+        result = hpf.process(chunk, cutoff_norm=0.9)  # High cutoff
+        assert np.max(np.abs(result)) < np.max(np.abs(chunk))
+
+    def test_output_shape(self):
+        hpf = HighPassFilter()
+        chunk = _make_chunk(256)
+        result = hpf.process(chunk, cutoff_norm=0.5)
         assert result.shape == chunk.shape
         assert result.dtype == np.float32
 

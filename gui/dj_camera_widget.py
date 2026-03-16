@@ -139,6 +139,16 @@ class DJCameraWidget(QLabel):
                 cv2.putText(frame, "PITCH", (mid_x - 20, mid_y - 10),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 200), 2)
 
+            elif gesture == "crossfade":
+                # Wrists — orange line
+                l_w = left_hand_data.landmark_pixel(0, w, h)
+                r_w = right_hand_data.landmark_pixel(0, w, h)
+                cv2.line(frame, l_w, r_w, (0, 165, 255), 3)
+                mid_x = (l_w[0] + r_w[0]) // 2
+                mid_y = (l_w[1] + r_w[1]) // 2
+                cv2.putText(frame, "X-FADE", (mid_x - 25, mid_y - 10),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
+
         # Debug: show finger up/down status for each hand
         if dj_cfg.DJ_DEBUG_CURLS:
             for hand in hands_data:
@@ -162,7 +172,8 @@ class DJCameraWidget(QLabel):
 
         # Draw DJ overlay info at top
         if self._two_hand_mode:
-            mode_text = "VOLUME" if self._left_gesture == "volume" else "PITCH"
+            modes = {"volume": "VOLUME", "pitch": "PITCH", "crossfade": "CROSSFADE"}
+            mode_text = modes.get(self._left_gesture, "TWO-HAND")
         else:
             mode_text = "Gesture Control"
         overlay_text = f"DJ Digital - {mode_text}"

@@ -22,7 +22,7 @@ try:
 except ImportError:
     pygame = None
 
-from .effects import LowPassFilter, PitchShifter, Echo, Reverb
+from .effects import LowPassFilter, HighPassFilter, PitchShifter, Echo, Reverb
 from .gesture_interpreter import DJControlState
 
 
@@ -37,11 +37,17 @@ class DJAudioEngine:
         self.sample_rate = sample_rate
         self.buffer_size = buffer_size
 
-        # Audio data
+        # Audio data — Deck A (primary)
         self._audio_data: np.ndarray | None = None  # Full track (stereo float32)
         self._playhead: int = 0
         self._total_samples: int = 0
         self._filename: str = ""
+
+        # Audio data — Deck B
+        self._audio_data_b: np.ndarray | None = None
+        self._playhead_b: int = 0
+        self._total_samples_b: int = 0
+        self._filename_b: str = ""
 
         # Control state (written from main thread, read from playback thread)
         self._control = DJControlState()
@@ -49,9 +55,14 @@ class DJAudioEngine:
 
         # Effects chain
         self._lowpass = LowPassFilter(sample_rate)
+        self._highpass = HighPassFilter(sample_rate)
         self._pitch = PitchShifter()
         self._echo = Echo(sample_rate)
         self._reverb = Reverb(sample_rate)
+
+        # Loop
+        self._loop_start: int = -1
+        self._loop_end: int = -1
 
         # Playback
         self._playing = False
@@ -86,8 +97,16 @@ class DJAudioEngine:
         return self._audio_data is not None
 
     @property
+    def is_loaded_b(self) -> bool:
+        return self._audio_data_b is not None
+
+    @property
     def filename(self) -> str:
         return self._filename
+
+    @property
+    def filename_b(self) -> str:
+        return self._filename_b
 
     @property
     def playhead_norm(self) -> float:
@@ -105,9 +124,10 @@ class DJAudioEngine:
     def position_seconds(self) -> float:
         return self._playhead / self.sample_rate
 
-    def load_file(self, path: str) -> bool:
-        """Load an audio file. Returns True on success."""
-        self.stop()
+    def load_file(self, path: str, deck: str = "a") -> bool:
+        """Load an audio file into deck A or B. Returns True on success."""
+        if deck == "a":
+            self.stop()
 
         try:
             if path.lower().endswith('.mp3'):
@@ -118,20 +138,28 @@ class DJAudioEngine:
             if data is None:
                 return False
 
-            self._audio_data = data
-            self._total_samples = len(data)
-            self._playhead = 0
-            self._filename = path.split("/")[-1].split("\\")[-1]
+            filename = path.split("/")[-1].split("\\")[-1]
 
-            print(f"Loaded: {self._filename} ({self._total_samples} samples, "
-                  f"{self._total_samples / self.sample_rate:.1f}s, "
-                  f"peak={np.max(np.abs(data)):.3f})")
-
-            # Reset effects
-            self._lowpass = LowPassFilter(self.sample_rate)
-            self._pitch = PitchShifter()
-            self._echo = Echo(self.sample_rate)
-            self._reverb = Reverb(self.sample_rate)
+            if deck == "b":
+                self._audio_data_b = data
+                self._total_samples_b = len(data)
+                self._playhead_b = 0
+                self._filename_b = filename
+                print(f"Deck B loaded: {filename} ({len(data)} samples, "
+                      f"{len(data) / self.sample_rate:.1f}s)")
+            else:
+                self._audio_data = data
+                self._total_samples = len(data)
+                self._playhead = 0
+                self._filename = filename
+                print(f"Deck A loaded: {filename} ({len(data)} samples, "
+                      f"{len(data) / self.sample_rate:.1f}s)")
+                # Reset effects
+                self._lowpass = LowPassFilter(self.sample_rate)
+                self._highpass = HighPassFilter(self.sample_rate)
+                self._pitch = PitchShifter()
+                self._echo = Echo(self.sample_rate)
+                self._reverb = Reverb(self.sample_rate)
 
             return True
 
@@ -184,7 +212,7 @@ class DJAudioEngine:
 
     def start(self):
         """Start audio playback."""
-        if self._audio_data is None:
+        if self._audio_data is None and self._audio_data_b is None:
             print("No audio data to play")
             return
 
@@ -212,7 +240,7 @@ class DJAudioEngine:
 
         print(f"Playback loop started (chunk={chunk_samples} samples, {self.CHUNK_DURATION}s)")
 
-        while self._playing and self._audio_data is not None:
+        while self._playing and (self._audio_data is not None or self._audio_data_b is not None):
             with self._lock:
                 ctrl = self._control
 
@@ -228,13 +256,54 @@ class DJAudioEngine:
             if not self._playing:
                 break
 
-            # Read chunk
-            chunk = self._get_chunk(chunk_samples)
+            # Scratch: modify playhead speed
+            scratch = ctrl.scratch_speed
+            if abs(scratch) > 0.05:
+                advance = int(chunk_samples * (1.0 + scratch * 2.0))
+            else:
+                advance = chunk_samples
 
-            # Advance playhead
-            self._playhead += chunk_samples
-            if self._playhead >= self._total_samples:
-                self._playhead %= self._total_samples
+            # Read chunk from Deck A
+            read_samples = abs(advance)
+            chunk_a = self._get_chunk(read_samples) if self._audio_data is not None else np.zeros((read_samples, 2), dtype=np.float32)
+
+            # Read chunk from Deck B
+            chunk_b = self._get_chunk_b(read_samples) if self._audio_data_b is not None else np.zeros((read_samples, 2), dtype=np.float32)
+
+            # Crossfade mix
+            cf = ctrl.crossfade
+            if cf <= 0.01:
+                chunk = chunk_a
+            elif cf >= 0.99:
+                chunk = chunk_b
+            else:
+                gain_a = np.cos(cf * np.pi / 2)
+                gain_b = np.sin(cf * np.pi / 2)
+                chunk = (chunk_a * gain_a + chunk_b * gain_b).astype(np.float32)
+
+            # Reverse audio when scratching backward
+            if advance < 0:
+                chunk = chunk[::-1].copy()
+
+            # Advance Deck A playhead (with loop support)
+            self._playhead += advance
+            if self.loop_active:
+                loop_len = self._loop_end - self._loop_start
+                if self._playhead >= self._loop_end:
+                    self._playhead = self._loop_start + (self._playhead - self._loop_end) % loop_len
+                elif self._playhead < self._loop_start:
+                    self._playhead = self._loop_end - (self._loop_start - self._playhead) % loop_len
+            else:
+                if self._playhead >= self._total_samples:
+                    self._playhead %= self._total_samples
+                elif self._playhead < 0:
+                    self._playhead %= self._total_samples
+
+            # Advance Deck B playhead
+            if self._audio_data_b is not None:
+                self._playhead_b += chunk_samples  # Deck B always plays at normal speed
+                if self._playhead_b >= self._total_samples_b:
+                    self._playhead_b %= self._total_samples_b
 
             # Re-read controls (may have changed during wait)
             with self._lock:
@@ -252,15 +321,22 @@ class DJAudioEngine:
                 if ctrl.lowpass_cutoff < 0.99:
                     chunk = self._lowpass.process(chunk, ctrl.lowpass_cutoff)
 
-                # 3. Echo
-                if ctrl.echo_wet > 0.01:
-                    chunk = self._echo.process(chunk, ctrl.echo_wet, ctrl.echo_delay_norm)
+                # 3. High-pass filter
+                if ctrl.highpass_cutoff > 0.01:
+                    chunk = self._highpass.process(chunk, ctrl.highpass_cutoff)
 
-                # 4. Reverb
+                # 4. Echo (with optional beat sync)
+                if ctrl.echo_wet > 0.01:
+                    delay_norm = ctrl.echo_delay_norm
+                    if ctrl.bpm > 0:
+                        delay_norm = self._beat_sync_delay(ctrl.bpm, ctrl.echo_delay_norm)
+                    chunk = self._echo.process(chunk, ctrl.echo_wet, delay_norm)
+
+                # 5. Reverb
                 if ctrl.reverb_freeze:
                     chunk = self._reverb.process(chunk, freeze=True)
 
-                # 5. Volume + mute
+                # 6. Volume + mute
                 if ctrl.is_muted:
                     chunk = chunk * 0
                 else:
@@ -290,6 +366,29 @@ class DJAudioEngine:
         with self._lock:
             self._control = state
 
+    @property
+    def loop_active(self) -> bool:
+        return self._loop_start >= 0 and self._loop_end > self._loop_start
+
+    def set_loop_start(self):
+        """Set loop start to current playhead."""
+        self._loop_start = self._playhead
+        self._loop_end = -1
+        print(f"Loop start: {self._loop_start} ({self._loop_start / self.sample_rate:.1f}s)")
+
+    def set_loop_end(self):
+        """Set loop end to current playhead and activate loop."""
+        if self._loop_start >= 0 and self._playhead > self._loop_start:
+            self._loop_end = self._playhead
+            print(f"Loop end: {self._loop_end} ({self._loop_end / self.sample_rate:.1f}s), "
+                  f"length: {(self._loop_end - self._loop_start) / self.sample_rate:.1f}s")
+
+    def clear_loop(self):
+        """Clear loop markers."""
+        self._loop_start = -1
+        self._loop_end = -1
+        print("Loop cleared")
+
     def seek(self, position_norm: float):
         """Seek to position (0-1)."""
         self._playhead = int(position_norm * self._total_samples)
@@ -310,6 +409,37 @@ class DJAudioEngine:
                 self._audio_data[:remaining],
             ])
         return chunk.copy()
+
+    def _get_chunk_b(self, n_samples: int) -> np.ndarray:
+        """Read n_samples from Deck B audio data."""
+        if self._audio_data_b is None:
+            return np.zeros((n_samples, 2), dtype=np.float32)
+
+        end = self._playhead_b + n_samples
+        if end <= self._total_samples_b:
+            chunk = self._audio_data_b[self._playhead_b:end]
+        else:
+            remaining = end - self._total_samples_b
+            chunk = np.vstack([
+                self._audio_data_b[self._playhead_b:],
+                self._audio_data_b[:remaining],
+            ])
+        return chunk.copy()
+
+    def _beat_sync_delay(self, bpm: float, delay_norm: float) -> float:
+        """Snap echo delay to nearest beat subdivision based on BPM."""
+        beat_ms = 60000.0 / bpm  # ms per beat
+        # Beat subdivisions: 1/1, 1/2, 1/4, 1/8, 1/16
+        subdivisions = [beat_ms, beat_ms / 2, beat_ms / 4, beat_ms / 8, beat_ms / 16]
+        # Map delay_norm to target ms
+        target_ms = cfg.DJ_ECHO_MIN_MS + delay_norm * (cfg.DJ_ECHO_MAX_MS - cfg.DJ_ECHO_MIN_MS)
+        # Find nearest subdivision within echo range
+        valid = [s for s in subdivisions if cfg.DJ_ECHO_MIN_MS <= s <= cfg.DJ_ECHO_MAX_MS]
+        if not valid:
+            return delay_norm
+        best = min(valid, key=lambda s: abs(s - target_ms))
+        # Convert back to norm
+        return (best - cfg.DJ_ECHO_MIN_MS) / (cfg.DJ_ECHO_MAX_MS - cfg.DJ_ECHO_MIN_MS)
 
     def _get_extra_samples(self, n: int) -> np.ndarray:
         """Get extra samples for pitch shifter."""
