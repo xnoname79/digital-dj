@@ -58,8 +58,6 @@ class DJMainWindow(QMainWindow):
         self._tap_times: list[float] = []
         # Loop state: 0=none, 1=start set, 2=looping
         self._loop_state: int = 0
-        # Active deck for loading
-        self._load_deck: str = "a"
 
         self._setup_ui()
         self._setup_camera()
@@ -98,7 +96,8 @@ class DJMainWindow(QMainWindow):
         right_layout = QVBoxLayout()
 
         self.controls_display = DJControlsDisplay()
-        self.controls_display.file_requested.connect(self._on_load_track)
+        self.controls_display.load_deck_a.connect(lambda: self._on_load_deck("a"))
+        self.controls_display.load_deck_b.connect(lambda: self._on_load_deck("b"))
         right_layout.addWidget(self.controls_display)
 
         main_layout.addLayout(right_layout, stretch=1)
@@ -109,9 +108,9 @@ class DJMainWindow(QMainWindow):
         self.camera_thread.start()
         self.status_label.setText("Ready! Load a track and use hand gestures to DJ.")
 
-    def _on_load_track(self):
-        """Open file dialog to load an audio track."""
-        print("Load Track button clicked")
+    def _on_load_deck(self, deck: str):
+        """Open file dialog to load an audio track into specified deck."""
+        print(f"Load Deck {deck.upper()} button clicked")
         formats = " ".join(f"*{ext}" for ext in cfg.DJ_SUPPORTED_FORMATS)
 
         # Try common music directories
@@ -122,12 +121,11 @@ class DJMainWindow(QMainWindow):
             start_dir = "/app"
 
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Audio Track", start_dir,
+            self, f"Load Audio Track — Deck {deck.upper()}", start_dir,
             f"Audio Files ({formats});;All Files (*)"
         )
         print(f"Selected file: {path!r}")
         if path:
-            deck = self._load_deck
             self.status_label.setText(f"Loading to Deck {deck.upper()}: {path}...")
             success = self.audio_engine.load_file(path, deck=deck)
             if success:
@@ -139,7 +137,6 @@ class DJMainWindow(QMainWindow):
                     self.audio_engine.start()
                 fn = self.audio_engine.filename_b if deck == "b" else self.audio_engine.filename
                 self.status_label.setText(f"Deck {deck.upper()}: {fn}")
-                self._load_deck = "a"  # Reset to deck A after loading
             else:
                 self.status_label.setText("Failed to load file!")
         else:
@@ -205,11 +202,9 @@ class DJMainWindow(QMainWindow):
         elif event.key() == Qt.Key.Key_L:
             self._handle_loop()
         elif event.key() == Qt.Key.Key_1:
-            self._load_deck = "a"
-            self.status_label.setText("Deck A selected — click Load Track")
+            self._on_load_deck("a")
         elif event.key() == Qt.Key.Key_2:
-            self._load_deck = "b"
-            self.status_label.setText("Deck B selected — click Load Track")
+            self._on_load_deck("b")
         else:
             super().keyPressEvent(event)
 

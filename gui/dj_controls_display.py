@@ -96,7 +96,9 @@ class EffectBar(QWidget):
 class DJControlsDisplay(QWidget):
     """Right panel: track info, waveform, effect levels."""
 
-    file_requested = pyqtSignal()  # Emitted when user clicks Load
+    file_requested = pyqtSignal()  # Emitted when user clicks Load (legacy)
+    load_deck_a = pyqtSignal()     # Emitted when user clicks Load Deck A
+    load_deck_b = pyqtSignal()     # Emitted when user clicks Load Deck B
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -108,14 +110,16 @@ class DJControlsDisplay(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSpacing(8)
 
-        # Load button
-        self.load_btn = QPushButton("Load Track")
-        self.load_btn.setStyleSheet(f"""
+        # Load buttons
+        load_row = QHBoxLayout()
+
+        self.load_btn_a = QPushButton("Load Deck A")
+        self.load_btn_a.setStyleSheet(f"""
             QPushButton {{
-                background-color: #00D4FF;
+                background-color: {cfg.DJ_ACCENT_COLOR};
                 color: #000;
                 font-weight: bold;
-                font-size: 14px;
+                font-size: 13px;
                 padding: 10px;
                 border-radius: 8px;
             }}
@@ -123,8 +127,27 @@ class DJControlsDisplay(QWidget):
                 background-color: #33DDFF;
             }}
         """)
-        self.load_btn.clicked.connect(self.file_requested.emit)
-        layout.addWidget(self.load_btn)
+        self.load_btn_a.clicked.connect(self.load_deck_a.emit)
+        load_row.addWidget(self.load_btn_a)
+
+        self.load_btn_b = QPushButton("Load Deck B")
+        self.load_btn_b.setStyleSheet("""
+            QPushButton {
+                background-color: #FF9800;
+                color: #000;
+                font-weight: bold;
+                font-size: 13px;
+                padding: 10px;
+                border-radius: 8px;
+            }
+            QPushButton:hover {
+                background-color: #FFB74D;
+            }
+        """)
+        self.load_btn_b.clicked.connect(self.load_deck_b.emit)
+        load_row.addWidget(self.load_btn_b)
+
+        layout.addLayout(load_row)
 
         # Track info — Deck A
         self.track_label = QLabel("A: No track loaded")
@@ -185,10 +208,10 @@ class DJControlsDisplay(QWidget):
             ("T", "Tap Tempo (BPM)"),
             ("L", "Loop (set/end/clear)"),
             ("✋+✋ Both open", "Crossfade A↔B"),
-            ("1 / 2", "Select Deck A/B"),
+            ("1 / 2", "Load Deck A/B"),
             ("R Idle + Y", "HPF (up=cut bass)"),
             ("R Open + Y", "Echo (up=wet, Y=delay)"),
-            ("R Fist", "Reverb freeze"),
+            ("R Pinch 🤏", "Reverb freeze"),
         ]
         for gesture, effect in guides:
             row = QHBoxLayout()

@@ -69,6 +69,28 @@ def _make_fist(handedness: str) -> HandData:
     return HandData(landmarks=lm, handedness=handedness, confidence=0.9)
 
 
+def _make_pinch(handedness: str) -> HandData:
+    """Make a hand with thumb tip touching index tip (pinch gesture)."""
+    lm = [(0.5, 0.5, 0.0)] * 21
+    # Thumb: tip at same position as index tip
+    lm[1] = (0.48, 0.48, 0.0)
+    lm[2] = (0.46, 0.46, 0.0)
+    lm[3] = (0.44, 0.44, 0.0)
+    lm[4] = (0.43, 0.42, 0.0)  # Thumb tip
+    # Index: tip near thumb tip
+    lm[5] = (0.48, 0.45, 0.0)
+    lm[6] = (0.46, 0.42, 0.0)
+    lm[7] = (0.44, 0.41, 0.0)
+    lm[8] = (0.43, 0.42, 0.0)  # Index tip — very close to thumb tip
+    # Middle, ring, pinky relaxed (not fully curled, not fully open)
+    for base in [9, 13, 17]:
+        lm[base] = (0.5, 0.46, 0.0)
+        lm[base + 1] = (0.5, 0.43, 0.0)
+        lm[base + 2] = (0.5, 0.41, 0.0)
+        lm[base + 3] = (0.5, 0.40, 0.0)
+    return HandData(landmarks=lm, handedness=handedness, confidence=0.9)
+
+
 def _make_index_only(handedness: str, wrist_x: float = 0.5) -> HandData:
     """Make a hand with only index finger extended (index up, others curled)."""
     y = 0.5
@@ -215,11 +237,11 @@ class TestGestureInterpreter:
         assert state.is_muted is True
         assert state.left_gesture == "fist"
 
-    def test_right_fist_freezes_reverb(self):
-        fist = _make_fist("Left")  # MediaPipe "Left" = user's right
-        state = _stabilize(self.interp, None, fist)
+    def test_right_pinch_freezes_reverb(self):
+        pinch = _make_pinch("Left")  # MediaPipe "Left" = user's right
+        state = _stabilize(self.interp, None, pinch)
         assert state.reverb_freeze is True
-        assert state.right_gesture == "fist"
+        assert state.right_gesture == "pinch"
 
     def test_left_open_sets_filter(self):
         hand = _make_open_hand("Right", wrist_y=0.2)

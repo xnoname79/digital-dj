@@ -8,7 +8,7 @@ Two-hand controls (when BOTH hands show same pose):
 
 Single-hand controls:
   Left hand:  open+Y → filter cutoff, fist → mute
-  Right hand: open+Y → echo wet (up=max) + echo delay, fist → reverb freeze
+  Right hand: open+Y → echo wet (up=max) + echo delay, pinch → reverb freeze
   Keyboard:   Space → play/pause
 
 Accuracy improvements:
@@ -19,27 +19,28 @@ Accuracy improvements:
 - Parameter retention: values hold at last position when gesture stops (no decay to default)
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
+import dj_config as cfg
 from hand_tracking.hand_data import HandData
 from hand_tracking.utils import distance, finger_curl_ratio, thumb_curl_ratio
-import dj_config as cfg
 
 
 @dataclass
 class DJControlState:
     """Current state of all DJ controls (updated every frame)."""
+
     # Continuous (0.0 - 1.0 unless noted)
     volume: float = 0.8
-    lowpass_cutoff: float = 1.0       # 1.0 = fully open (20kHz)
-    highpass_cutoff: float = 0.0      # 0.0 = off (20Hz), 1.0 = 5kHz
-    pitch_shift: float = 0.0          # -1.0 to +1.0 → maps to +/- semitones
+    lowpass_cutoff: float = 1.0  # 1.0 = fully open (20kHz)
+    highpass_cutoff: float = 0.0  # 0.0 = off (20Hz), 1.0 = 5kHz
+    pitch_shift: float = 0.0  # -1.0 to +1.0 → maps to +/- semitones
     echo_wet: float = 0.0
-    echo_delay_norm: float = 0.4      # 0-1, maps to DJ_ECHO_MIN_MS..MAX_MS
+    echo_delay_norm: float = 0.4  # 0-1, maps to DJ_ECHO_MIN_MS..MAX_MS
     reverb_freeze: bool = False
-    scratch_speed: float = 0.0        # -1.0 to +1.0 (negative = reverse)
-    bpm: float = 0.0                  # 0 = manual echo, >0 = beat-synced
-    crossfade: float = 0.0            # 0.0 = Deck A, 1.0 = Deck B
+    scratch_speed: float = 0.0  # -1.0 to +1.0 (negative = reverse)
+    bpm: float = 0.0  # 0 = manual echo, >0 = beat-synced
+    crossfade: float = 0.0  # 0.0 = Deck A, 1.0 = Deck B
 
     # Discrete triggers
     is_playing: bool = True
@@ -48,7 +49,7 @@ class DJControlState:
     # Visual feedback labels
     left_gesture: str = "none"
     right_gesture: str = "none"
-    two_hand_mode: bool = False       # True when both hands controlling volume/pitch
+    two_hand_mode: bool = False  # True when both hands controlling volume/pitch
 
 
 def _all_curls(landmarks: list) -> list[float]:
@@ -63,14 +64,18 @@ def _all_curls(landmarks: list) -> list[float]:
 
 def _is_fist_enter(curls: list[float], thumb_curl: float) -> bool:
     """Check if hand is entering fist state (strict threshold)."""
-    return (all(c < cfg.DJ_FIST_CURL_THRESHOLD for c in curls)
-            and thumb_curl < cfg.DJ_FIST_CURL_THRESHOLD)
+    return (
+        all(c < cfg.DJ_FIST_CURL_THRESHOLD for c in curls)
+        and thumb_curl < cfg.DJ_FIST_CURL_THRESHOLD
+    )
 
 
 def _is_fist_hold(curls: list[float], thumb_curl: float) -> bool:
     """Check if hand is still in fist state (relaxed threshold for hysteresis)."""
-    return (all(c < cfg.DJ_FIST_RELEASE_THRESHOLD for c in curls)
-            and thumb_curl < cfg.DJ_FIST_RELEASE_THRESHOLD)
+    return (
+        all(c < cfg.DJ_FIST_RELEASE_THRESHOLD for c in curls)
+        and thumb_curl < cfg.DJ_FIST_RELEASE_THRESHOLD
+    )
 
 
 def _is_open_enter(curls: list[float]) -> bool:
@@ -100,7 +105,9 @@ def _apply_dead_zone(value: float, dead_zone: float) -> float:
     return sign * (abs(value) - dead_zone) / (1.0 - dead_zone)
 
 
-def _finger_extended_y(landmarks: list, tip_idx: int, pip_idx: int, mcp_idx: int) -> bool:
+def _finger_extended_y(
+    landmarks: list, tip_idx: int, pip_idx: int, mcp_idx: int
+) -> bool:
     """Check if a finger is extended using Y-position: tip above PIP and PIP above MCP.
     In MediaPipe normalized coords, lower Y = higher on screen."""
     return landmarks[tip_idx][1] < landmarks[pip_idx][1] < landmarks[mcp_idx][1]
@@ -177,15 +184,22 @@ class GestureInterpreter:
         self._two_hand_pose = "none"  # "volume", "pitch", or "none"
         self._left_prev_wrist_x: float = 0.5  # For scratch velocity tracking
 
-    def update(self, left_hand: HandData | None, right_hand: HandData | None) -> DJControlState:
+    def update(
+        self, left_hand: HandData | None, right_hand: HandData | None
+    ) -> DJControlState:
         """Process current frame hands and return updated control state.
 
         Key behavior: effect parameters (volume, pitch, filter, echo) are HELD
         at their last value when the controlling gesture stops. They only change
         when actively controlled by a gesture.
         """
-        left_ok = left_hand is not None and left_hand.confidence > cfg.DJ_CONFIDENCE_THRESHOLD
-        right_ok = right_hand is not None and right_hand.confidence > cfg.DJ_CONFIDENCE_THRESHOLD
+        left_ok = (
+            left_hand is not None and left_hand.confidence > cfg.DJ_CONFIDENCE_THRESHOLD
+        )
+        right_ok = (
+            right_hand is not None
+            and right_hand.confidence > cfg.DJ_CONFIDENCE_THRESHOLD
+        )
 
         # Two-hand mode: both hands visible AND matching pose → volume or pitch
         two_hand_handled = False
@@ -249,7 +263,9 @@ class GestureInterpreter:
             else:
                 vol_raw = 0.5
             vol_raw = max(0.0, min(1.0, vol_raw))
-            self.state.volume = _ema(self.state.volume, vol_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA)
+            self.state.volume = _ema(
+                self.state.volume, vol_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA
+            )
 
             self.state.is_muted = False
             self.state.two_hand_mode = True
@@ -272,7 +288,9 @@ class GestureInterpreter:
             pitch_raw = pitch_raw * 2.0 - 1.0
             pitch_raw = max(-1.0, min(1.0, pitch_raw))
             pitch_raw = _apply_dead_zone(pitch_raw, cfg.DJ_PITCH_DEAD_ZONE)
-            self.state.pitch_shift = _ema(self.state.pitch_shift, pitch_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA)
+            self.state.pitch_shift = _ema(
+                self.state.pitch_shift, pitch_raw, cfg.DJ_TWO_HAND_SMOOTHING_ALPHA
+            )
 
             self.state.two_hand_mode = True
             self.state.left_gesture = "pitch"
@@ -290,7 +308,9 @@ class GestureInterpreter:
             else:
                 cf_raw = 0.5
             cf_raw = max(0.0, min(1.0, cf_raw))
-            self.state.crossfade = _ema(self.state.crossfade, cf_raw, cfg.DJ_CROSSFADE_SMOOTHING_ALPHA)
+            self.state.crossfade = _ema(
+                self.state.crossfade, cf_raw, cfg.DJ_CROSSFADE_SMOOTHING_ALPHA
+            )
 
             self.state.two_hand_mode = True
             self.state.left_gesture = "crossfade"
@@ -302,8 +322,9 @@ class GestureInterpreter:
         # Poses don't match a two-hand control → fall through to single-hand
         return False
 
-    def _classify_left(self, curls: list[float], thumb_curl: float,
-                       pinch_dist: float) -> str:
+    def _classify_left(
+        self, curls: list[float], thumb_curl: float, pinch_dist: float
+    ) -> str:
         """Classify left hand gesture with hysteresis."""
         prev = self._left_prev_gesture
 
@@ -319,18 +340,21 @@ class GestureInterpreter:
 
         return "idle"
 
-    def _classify_right(self, curls: list[float], thumb_curl: float,
-                        pinch_dist: float) -> str:
+    def _classify_right(
+        self, curls: list[float], thumb_curl: float, pinch_dist: float
+    ) -> str:
         """Classify right hand gesture with hysteresis."""
         prev = self._right_prev_gesture
 
-        if prev == "fist" and _is_fist_hold(curls, thumb_curl):
-            return "fist"
+        # Pinch hold (hysteresis — relaxed threshold to keep holding)
+        # if prev == "pinch" and pinch_dist < cfg.DJ_PINCH_RELEASE_THRESHOLD:
+        #     return "pinch"
         if prev == "open" and _is_open_hold(curls):
             return "open"
 
-        if _is_fist_enter(curls, thumb_curl):
-            return "fist"
+        # Pinch enter (strict threshold)
+        # if pinch_dist < cfg.DJ_PINCH_THRESHOLD:
+        #     return "pinch"
         if _is_open_enter(curls):
             return "open"
 
@@ -378,9 +402,9 @@ class GestureInterpreter:
         gesture = self._right_tracker.propose(raw_gesture)
         self._right_prev_gesture = gesture
 
-        if gesture == "fist":
+        if gesture == "pinch":
             self.state.reverb_freeze = True
-            self.state.right_gesture = "fist"
+            # self.state.right_gesture = "pinch"
 
         elif gesture == "open":
             wrist_y = lm[0][1]
@@ -397,5 +421,7 @@ class GestureInterpreter:
             self.state.right_gesture = "idle"
             # HPF control: hand high = cut bass, hand low = off
             wrist_y = lm[0][1]
-            hpf = 1.0 - max(0.0, min(1.0, wrist_y))  # top=1.0 (cut bass), bottom=0.0 (off)
+            hpf = 1.0 - max(
+                0.0, min(1.0, wrist_y)
+            )  # top=1.0 (cut bass), bottom=0.0 (off)
             self.state.highpass_cutoff = _ema(self.state.highpass_cutoff, hpf)
